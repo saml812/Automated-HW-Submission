@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MATH250 Automated Assignment Submission</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 1.5rem; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { text-align: left; padding: .5rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+    .nowrap { white-space: nowrap; }
+    .problems { width: 80%; }
+    .flash { background: #eef; padding: .5rem; }
+    .failed { color: #b00; }
+  </style>
+</head>
+<body>
+  <h1>MATH250 Automated Assignment Submission</h1>
+
+  {% for message in get_flashed_messages() %}
+    <p class="flash">{{ message }}</p>
+  {% endfor %}
+
+  <h2>1. Upload schedule</h2>
+  <form method="post" action="/schedule" enctype="multipart/form-data">
+    <input type="file" name="pdf" accept=".pdf" required>
+    <button>Import</button>
+  </form>
+
+  <h2>2. Submit assignments</h2>
+  {% if not records %}
+    <p>No assignments yet. Upload the schedule first.</p>
+  {% else %}
+  <table>
+    <tr><th>Due</th><th>Problems</th><th>Status</th><th></th></tr>
+    {% for r in records %}
+    <tr>
+      <td class="nowrap">{{ r.due_at | when }}</td>
+      <td class="problems">
+        {% for t in r.topics %}{{ t.topic }}: {{ t.problems }}<br>{% endfor %}
+      </td>
+      <td class="{{ r.status }}">
+        <span class="nowrap">{{ r.status }}</span>
+        {% if r.status == "scheduled" %}<br><span class="nowrap">sends {{ r.send_at | when }}</span>{% endif %}
+        {% if r.status == "failed" %}<br>{{ r.last_error }}{% endif %}
+      </td>
+      <td>
+        {% if r.status in can_upload %}
+          {# Hidden until a file is chosen. "Send" if the window is open now, else "Schedule". #}
+          {% set action = "Send" if r.id in open_now else "Schedule" %}
+          <form class="schedule" method="post" action="/hw/{{ r.id }}/submit" enctype="multipart/form-data">
+            <input type="file" name="pdf" accept=".pdf" required>
+            <button hidden data-label="{{ action }}">{{ action }}</button>
+          </form>
+        {% endif %}
+        {% if r.status == "scheduled" %}
+          <form method="post" action="/hw/{{ r.id }}/cancel"
+                onsubmit="return confirm('Cancel this? The queued email will be deleted and not sent.')">
+            <button>Cancel</button>
+          </form>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+
+  <script>
+    // 1. The Send/Schedule button appears only when a file is chosen.
+    // 2. Undo window: clicking it waits 10 seconds before uploading. Cancel in that time and nothing happens.
+    const UNDO_SECONDS = 10;
+    document.querySelectorAll("form.schedule").forEach(form => {
+      const input = form.querySelector("input[type=file]");
+      const button = form.querySelector("button");
+      const label = button.dataset.label;                       // "Send" or "Schedule"
+      const verb = label === "Send" ? "Sending" : "Scheduling";
+
+      input.addEventListener("change", () => { button.hidden = input.files.length === 0; });
+
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.textContent = "Cancel";
+        form.append(" ", cancel);
+
+        let left = UNDO_SECONDS;
+        input.disabled = button.disabled = true;
+        button.textContent = `${verb} in ${left}s`;
+        const timer = setInterval(() => {
+          left -= 1;
+          if (left > 0) {
+            button.textContent = `${verb} in ${left}s`;
+            return;
+          }
+          clearInterval(timer);
+          cancel.remove();
+          input.disabled = false;              // disabled inputs aren't uploaded
+          button.textContent = `${verb}…`;
+          form.submit();                       // doesn't fire "submit" again
+        }, 1000);
+
+        cancel.onclick = () => {
+          clearInterval(timer);
+          cancel.remove();
+          input.disabled = button.disabled = false;
+          button.textContent = label;
+        };
+      });
+    });
+  </script>
+</body>
+</html>

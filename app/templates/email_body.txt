@@ -1,0 +1,6 @@
+Hello Professor,
+
+Attached is my MATH250 homework due {{ due.strftime("%A, %B %d, %Y") }}:
+
+Thank you,
+{{ student_name }}
