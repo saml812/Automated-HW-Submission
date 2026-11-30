@@ -29,7 +29,7 @@ CONFIG = {
     "check_every": 5,         # seconds between send checks
 }
 
-# Status flow: pending -> scheduled -> sending -> sent (or failed)
+# Status flow: pending -> scheduled -> sending -> sent (or failed); "past" = due before import
 CAN_UPLOAD = ("pending", "failed")  # statuses that accept an upload
 
 LOCK = threading.RLock()   # one record change at a time
@@ -111,9 +111,13 @@ def import_schedule(schedule_pdf: Path) -> str:
         rec: dict[str, Any] | None = store.load(due_date)
         if rec is None:
             rec = {"id": due_date, "status": "pending"}
-        if rec["status"] not in CAN_UPLOAD:
+        if rec["status"] not in (*CAN_UPLOAD, "past"):
             continue  # leave scheduled/sending/sent alone
         rec["topics"] = topics
+        if now() > window_end(rec):
+            rec["status"] = "past"  # due date passed: only Delete is offered
+        elif rec["status"] == "past":
+            rec["status"] = "pending"  # window moved later in CONFIG
         store.save_record(rec)
 
     if undated:

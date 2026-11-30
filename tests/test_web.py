@@ -305,3 +305,34 @@ def test_upload_rejects_non_pdf_and_bad_id():
     assert client.post("/hw/..%5C..%5Cx/submit").status_code == 404  # ids become file names
     fake = {"pdf": (BytesIO(b"x"), "hw.pdf")}
     assert client.post("/hw/2026-02-30/submit", data=fake).status_code == 404  # not a real date
+
+
+#  Re-import marks past-due assignments
+def test_import_marks_past_due_as_past_with_only_delete(monkeypatch, flow):
+    monkeypatch.setattr(pdfs, "get_schedule_text", lambda path: (
+        "Problems Due Date\nOld: 1 Wed. 12/2\nNext: 2 Mon. 12/14"))
+    set_time(monkeypatch, 2026, 12, 3, 9, 0)  # 12/2 is over
+    web.import_schedule(DUMMY)
+
+    assert record()["status"] == "past"
+    assert record("2026-12-14")["status"] == "pending"
+    html = page()
+    assert f"/hw/{DUE}/submit" not in html and f"/hw/{DUE}/cancel" not in html
+    assert f"/hw/{DUE}/delete" in html
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 already past."
+
+def test_import_leaves_sent_alone_even_if_past(monkeypatch, flow):
+    store.save_record({**record(), "status": "sent"})
+    monkeypatch.setattr(pdfs, "get_schedule_text", lambda path: "Problems Due Date\nOld: 1 Wed. 12/2")
+    set_time(monkeypatch, 2026, 12, 3, 9, 0)
+    web.import_schedule(DUMMY)
+    assert record()["status"] == "sent"
+
+def test_import_unmarks_past_if_window_moved_later(monkeypatch, flow):
+    monkeypatch.setattr(pdfs, "get_schedule_text", lambda path: "Problems Due Date\nOld: 1 Wed. 12/2")
+    set_time(monkeypatch, 2026, 12, 2, 12, 0)  # after 11:00 class
+    web.import_schedule(DUMMY)
+    assert record()["status"] == "past"
+    monkeypatch.setitem(web.CONFIG, "class_start", "13:00")
+    web.import_schedule(DUMMY)
+    assert record()["status"] == "pending"
