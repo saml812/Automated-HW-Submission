@@ -1,12 +1,15 @@
+import json
 import os
 import re
+import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from flask import Flask, abort, flash, redirect, render_template, request, url_for
+from flask import Flask, Response, abort, flash, redirect, render_template, request, url_for
 
 from app import mail, pdfs, store
 
@@ -16,59 +19,85 @@ load_dotenv()
 CONFIG = {
     "student_name": os.getenv("STUDENT_NAME", ""),
     "instructor_email": os.getenv("INSTRUCTOR_EMAIL", ""),
+    "sender_email": os.getenv("SENDER_EMAIL", ""),
 
     # settings
     "timezone": "America/New_York",
-    "class_start": "11:00",   # due time
-    "window_opens": "00:00",  # start time
-    "max_mb": 3.0,            # max attachment size
+    "class_start": "18:00",   # due time
+    "window_opens": "17:32",  # start time
+    "max_mb": 5.0,            # max attachment size
+    "check_every": 5,         # seconds between send checks
 }
 
-# Statuses that can take an upload (a scheduled one can only be canceled)
-CAN_UPLOAD = ("pending", "failed")
+# Status flow: pending -> scheduled -> sending -> sent (or failed)
+CAN_UPLOAD = ("pending", "failed")  # statuses that accept an upload
+
+LOCK = threading.RLock()   # one record change at a time
+WAKE = threading.Event()   # wakes the sender early
 
 app = Flask(__name__)
-app.secret_key = os.urandom(16)
+app.secret_key = os.getenv("SECRET_KEY", "local-only")
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
 
-# Time 
-# Records store local times without a zone ("2026-12-02T11:00"); these add it.
+# Time
 def now() -> datetime:
     return datetime.now(ZoneInfo(CONFIG["timezone"]))
 
 def local(iso: str) -> datetime:
+    """Date/time string -> local time."""
     return datetime.fromisoformat(iso).replace(tzinfo=ZoneInfo(CONFIG["timezone"]))
 
-# Window opens at midnight until class starts.
+# Submission window: window_opens to class_start on the due date (read from CONFIG each time)
+def _on_due_date(rec: dict, hhmm: str) -> datetime:
+    """A time of day on the assignment's due date (its id)."""
+    t = datetime.strptime(hhmm, "%H:%M")
+    return local(rec["id"]).replace(hour=t.hour, minute=t.minute)
+
 def window_start(rec: dict) -> datetime:
-    opens = datetime.strptime(CONFIG["window_opens"], "%H:%M")
-    return local(rec["due_at"]).replace(hour=opens.hour, minute=opens.minute)
+    """When the window opens."""
+    return _on_due_date(rec, CONFIG["window_opens"])
 
 def window_end(rec: dict) -> datetime:
-    return local(rec["due_at"])
+    """When the window closes (the due time)."""
+    return _on_due_date(rec, CONFIG["class_start"])
 
+def window_open(rec: dict) -> bool:
+    """Is the window open right now?"""
+    return window_start(rec) <= now() <= window_end(rec)
+
+# Display
 @app.template_filter("when")
-def show_when(value: str | datetime) -> str:
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value)
+def show_when(value: datetime) -> str:
     return value.strftime("%m/%d/%Y %I:%M %p")
 
+def show_clock(value: datetime) -> str:
+    return value.strftime("%I:%M %p").lstrip("0")
+
+app.add_template_filter(window_end, "due")
+
+@app.template_filter("window")
+def show_window(rec: dict) -> str:
+    """e.g. "Mon 11/30, 5:00 PM – 10:00 PM"."""
+    start, end = window_start(rec), window_end(rec)
+    return f"{start.strftime('%a %m/%d')}, {show_clock(start)} – {show_clock(end)}"
+
 def label(hw_id: str) -> str:
+    """e.g. "HW due 12/02/2026"."""
     due = datetime.fromisoformat(hw_id)
     return "HW due " + due.strftime("%m/%d/%Y")
 
-# Workflow 1: homework schedule 
+# Schedule
 def import_schedule(schedule_pdf: Path) -> str:
-    """Create one assignment per due date, listing every topic due that day."""
+    """Create one assignment per due date from the schedule PDF."""
     if not pdfs.is_valid_pdf(schedule_pdf):
-        return "Rejected: the schedule isn't a readable PDF."
+        return "Schedule rejected."
     text = pdfs.get_schedule_text(schedule_pdf)
     if not text.strip():
-        return "No text found in the schedule PDF."
+        return "Schedule rejected."
 
     rows = pdfs.get_schedule_rows(text, now().year)
 
-    # Group the rows by due date: everything due the same day is one assignment.
+    # Group topics by due date
     by_date: dict[str, list[dict]] = {}
     undated = []
     for row in rows:
@@ -76,121 +105,176 @@ def import_schedule(schedule_pdf: Path) -> str:
         if not due_date:
             undated.append(row["topic"])
             continue
-        if due_date not in by_date:
-            by_date[due_date] = []
-        by_date[due_date].append({"topic": row["topic"], "problems": row["problems"]})
+        by_date.setdefault(due_date, []).append({"topic": row["topic"], "problems": row["problems"]})
 
     for due_date, topics in by_date.items():
-        # A record holds mixed values (strings, a list of topics, None), so say so up front.
         rec: dict[str, Any] | None = store.load(due_date)
         if rec is None:
             rec = {"id": due_date, "status": "pending"}
-        if rec["status"] in ("scheduled", "sent"):
-            continue  # don't change an assignment that's already been handed off or sent
+        if rec["status"] not in CAN_UPLOAD:
+            continue  # leave scheduled/sending/sent alone
         rec["topics"] = topics
-        rec["due_at"] = f"{due_date}T{CONFIG['class_start']}"
         store.save_record(rec)
 
-    message = f"Imported {len(rows)} rows into {len(by_date)} assignments."
     if undated:
-        message += f" Couldn't read a due date for: {'; '.join(undated)}."
-    return message
+        return f"Schedule imported (no date for: {'; '.join(undated)})."
+    return "Schedule imported."
 
-# Workflow 2: homework 
+# Homework
 def create_email(rec: dict) -> tuple[str, str]:
-    """Create the subject and body templates for this assignment."""
+    """Subject and body from the email templates."""
     context = dict(rec)
     context["student_name"] = CONFIG["student_name"]
-    context["due"] = local(rec["due_at"])
+    context["due"] = window_end(rec)
     subject = app.jinja_env.get_template("email_subject.txt").render(context)
     body = app.jinja_env.get_template("email_body.txt").render(context)
     return subject.strip(), body.strip()
 
 def submit(hw_id: str, homework_pdf: Path) -> str:
-    if not pdfs.is_valid_pdf(homework_pdf):
-        return f"{label(hw_id)}: rejected."
-    rec = store.load(hw_id)
-    if rec is None:
-        return "Assignment not found."
-    if rec["status"] not in CAN_UPLOAD:
-        return f"{label(hw_id)} is already {rec['status']}."
-    if now() > window_end(rec):
-        return f"{label(hw_id)}: the submission window has closed."
+    """Compress the PDF, build the email and schedule it."""
+    with LOCK:
+        if not pdfs.is_valid_pdf(homework_pdf):
+            return f"{label(hw_id)} rejected."
+        rec = store.load(hw_id)
+        if rec is None:
+            return "Not found."
+        if rec["status"] not in CAN_UPLOAD:
+            return f"{label(hw_id)} already {rec['status']}."
+        if now() > window_end(rec):
+            return f"{label(hw_id)} closed."
 
-    # Step 2: compress.  Step 3: build the email.
-    destination = store.get_submission_pdf(hw_id)
-    pdf = pdfs.compress(homework_pdf, destination, CONFIG["max_mb"])
-    subject, body = create_email(rec)
-    rec["subject"] = subject
-    rec["body"] = body
+        # Compress and build the email
+        destination = store.get_submission_pdf(hw_id)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        pdfs.compress(homework_pdf, destination, CONFIG["max_mb"])
+        subject, body = create_email(rec)
+        rec["subject"] = subject
+        rec["body"] = body
+        rec["last_error"] = None
 
-    # Send at midnight on the due date, or right away if the window is already open.
-    send_at = max(now(), window_start(rec))
-    rec["send_at"] = send_at.strftime("%Y-%m-%dT%H:%M")
-    rec["last_error"] = None
-
-    # Step 4: hand it to Outlook, held until the send time.
-    try:
-        rec["job"] = mail.schedule(rec, pdf, CONFIG, send_at)
-    except mail.MailError as exc:
-        rec["status"] = "failed"
-        rec["last_error"] = str(exc)
+        # The sender emails it when the window opens (now, if already open)
+        rec["status"] = "scheduled"
         store.save_record(rec)
-        return f"{label(hw_id)} failed: {exc}"
-
-    rec["status"] = "scheduled"
-    store.save_record(rec)
-    return f"{label(hw_id)} scheduled for {show_when(send_at)}."
+        sending_now = window_open(rec)
+    WAKE.set()
+    if sending_now:
+        return f"{label(hw_id)} sending."
+    return f"{label(hw_id)} scheduled."
 
 def cancel(hw_id: str) -> str:
-    """Delete the held email from the Outlook Outbox and set the assignment back to pending."""
-    rec = store.load(hw_id)
-    if rec is None:
-        return "Assignment not found."
-    if rec["status"] != "scheduled":
-        return f"{label(hw_id)} is {rec['status']}; there's nothing to cancel."
-    if now() >= local(rec["send_at"]):
-        return f"{label(hw_id)} can't be canceled: its send time has passed."
+    """Unschedule a submission."""
+    with LOCK:
+        rec = store.load(hw_id)
+        if rec is None:
+            return "Not found."
+        if rec["status"] != "scheduled":
+            return f"{label(hw_id)} {rec['status']}."
+        rec["status"] = "pending"
+        rec["last_error"] = None
+        store.save_record(rec)
+        return f"{label(hw_id)} canceled."
 
-    try:
-        mail.cancel(rec["job"])
-    except mail.MailError as exc:
-        return f"{label(hw_id)} was NOT canceled: {exc}"
+def delete(hw_id: str) -> str:
+    """Remove an assignment and its files."""
+    with LOCK:
+        rec = store.load(hw_id)
+        if rec is None:
+            return "Not found."
+        store.delete(hw_id)
+    return f"{label(hw_id)} deleted."
 
-    rec["status"] = "pending"
-    rec["send_at"] = None
-    rec["job"] = None
-    rec["last_error"] = None
-    store.save_record(rec)
-    return f"{label(hw_id)} canceled."
+# Background sender
+def check_sends() -> None:
+    """Send scheduled emails whose window is open; mark them sent once in Sent Items.
+    Outlook calls happen outside the lock (Outlook can be slow)."""
+    to_send, to_confirm = [], []
+    with LOCK:
+        for rec in store.get_all_records():
+            if rec["status"] == "scheduled":
+                if now() > window_end(rec):
+                    # Never send late
+                    rec["status"] = "failed"
+                    rec["last_error"] = "window closed before it was sent"
+                    store.save_record(rec)
+                elif window_open(rec):
+                    rec["status"] = "sending"  # claim it
+                    rec["job"] = None
+                    store.save_record(rec)
+                    to_send.append(rec)
+            elif rec["status"] == "sending" and rec.get("job"):  # job = Outlook accepted it
+                to_confirm.append(rec)
+
+    for rec in to_send:
+        changes = {}
+        try:
+            changes["job"] = mail.send(rec, store.get_submission_pdf(rec["id"]), CONFIG)
+        except mail.MailError as exc:
+            changes = {"status": "failed", "last_error": str(exc)}
+        with LOCK:
+            current = store.load(rec["id"])
+            if current and current["status"] == "sending":  # skip if deleted meanwhile
+                store.save_record({**current, **changes})
+
+    for rec in to_confirm:
+        if mail.is_sent(rec["subject"]):
+            with LOCK:
+                current = store.load(rec["id"])
+                if current and current["status"] == "sending" and current.get("job") == rec["job"]:
+                    current["status"] = "sent"
+                    store.save_record(current)
+
+def _sender_loop() -> None:
+    """Run check_sends every few seconds, or right away when woken."""
+    while True:
+        try:
+            check_sends()
+        except Exception:  # keep going; retry next pass
+            app.logger.exception("send check failed")
+        WAKE.wait(CONFIG["check_every"])
+        WAKE.clear()
+
+def start_sender() -> None:
+    threading.Thread(target=_sender_loop, name="sender", daemon=True).start()
 
 
-# Routes 
+# Routes
 @app.get("/")
 def index():
     records = store.get_all_records()
+    open_now = _open_now(records)
+    return render_template("index.html", records=records, open_now=open_now, can_upload=CAN_UPLOAD,
+                           version=_version(records, open_now))
 
-    # Once a scheduled email's send time has passed and it has left the Outlook Outbox, it's sent.
-    for rec in records:
-        if rec["status"] != "scheduled" or not rec.get("job"):
-            continue
-        if now() >= local(rec["send_at"]) and mail.is_sent(rec["job"]):
-            rec["status"] = "sent"
-            store.save_record(rec)
+@app.get("/events")
+def events():
+    """Live updates: push the page version on every change; the page reloads when it differs."""
+    def stream():
+        last = None
+        while True:
+            records = store.get_all_records()
+            current = _version(records, _open_now(records))
+            if current != last:
+                yield f"data: {current}\n\n"
+                last = current
+            else:
+                yield ": keep-alive\n\n"  # also ends the loop when the tab closes
+            with store.changed:
+                store.changed.wait(timeout=1)
+    return Response(stream(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
 
-    # Assignments whose window is open right now: an upload sends immediately ("Send").
-    open_now = set()
-    for rec in records:
-        if not rec.get("due_at"):
-            continue
-        if window_start(rec) <= now() <= window_end(rec):
-            open_now.add(rec["id"])
+def _open_now(records: list[dict]) -> set:
+    """Ids of assignments whose window is open."""
+    return {r["id"] for r in records if window_open(r)}
 
-    return render_template("index.html", records=records, open_now=open_now, can_upload=CAN_UPLOAD)
+STARTED = time.time()  # new on each restart, so the page reloads after code edits
+
+def _version(records: list[dict], open_now: set) -> str:
+    """One-line snapshot of what the page shows."""
+    return json.dumps([STARTED, records, sorted(open_now)])
 
 @app.post("/schedule")
 def upload_schedule():
-    path = _save_upload("schedule.pdf")
+    path = _save_upload(store.get_uploads_dir() / "schedule.pdf")
     if path:
         _run(import_schedule, path)
     return redirect(url_for("index"))
@@ -198,9 +282,15 @@ def upload_schedule():
 @app.post("/hw/<hw_id>/submit")
 def upload_homework(hw_id):
     _check_id(hw_id)
-    path = _save_upload(f"HW_{hw_id}.pdf")
+    path = _save_upload(store.get_upload_pdf(hw_id))
     if path:
         _run(submit, hw_id, path)
+    return redirect(url_for("index"))
+
+@app.post("/hw/<hw_id>/delete")
+def delete_homework(hw_id):
+    _check_id(hw_id)
+    flash(delete(hw_id))
     return redirect(url_for("index"))
 
 @app.post("/hw/<hw_id>/cancel")
@@ -210,7 +300,7 @@ def cancel_homework(hw_id):
     return redirect(url_for("index"))
 
 def _check_id(hw_id: str) -> None:
-    """Ids become file names, so allow only a real YYYY-MM-DD date (not 2026-02-30)."""
+    """Only real YYYY-MM-DD dates (ids become file names)."""
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", hw_id):
         abort(404)
     try:
@@ -218,24 +308,30 @@ def _check_id(hw_id: str) -> None:
     except ValueError:
         abort(404)
 
-def _save_upload(name: str) -> Path | None:
+def _save_upload(path: Path) -> Path | None:
+    """Save the uploaded PDF to path."""
     file = request.files.get("pdf")
     if not file or not file.filename:
-        flash("Choose a file first.")
+        flash("Choose a file.")
         return None
     if not file.filename.lower().endswith(".pdf"):
-        flash("Only PDF files are accepted.")
+        flash("PDF only.")
         return None
-    store.get_uploads_dir().mkdir(parents=True, exist_ok=True)
-    path = store.get_uploads_dir() / name
+    path.parent.mkdir(parents=True, exist_ok=True)
     file.save(path)
     return path
 
 def _run(action, *args) -> None:
+    """Run an action and show its message."""
     try:
         flash(action(*args))
-    except pdfs.PdfError as exc:
-        flash(f"Rejected: {exc}.")
+    except pdfs.PdfError:
+        flash("Rejected.")
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000)
+    debug = os.getenv("DEBUG") == "1"  # restart on code/template edits
+    # Debug mode runs two processes; only the server one sends
+    if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        start_sender()
+    templates = [str(p) for p in (Path(__file__).parent / "templates").iterdir()]
+    app.run(host="127.0.0.1", port=5000, debug=debug, extra_files=templates)

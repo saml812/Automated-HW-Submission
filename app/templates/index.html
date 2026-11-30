@@ -5,13 +5,36 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MATH250 Automated Assignment Submission</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 1.5rem; }
+    body { font-family: system-ui, sans-serif; line-height: 1.4; width: 96%; margin: 2rem auto; color: #222; }
+    h1 { font-size: 1.4rem; margin: 0 0 1.5rem; }
+    h2 { font-size: 1.1rem; margin: 2rem 0 .75rem; }
+    form { margin: 0; }
+    .flash { background: #eef3ff; border-radius: 4px; padding: .5rem .75rem; margin: 0 0 .5rem; }
     table { border-collapse: collapse; width: 100%; }
-    th, td { text-align: left; padding: .5rem; border-bottom: 1px solid #ddd; vertical-align: top; }
+    th, td { text-align: left; padding: .6rem .75rem; border-bottom: 1px solid #e3e3e3; vertical-align: top; }
+    th { font-size: .85rem; color: #666; font-weight: 600; }
     .nowrap { white-space: nowrap; }
-    .problems { width: 80%; }
-    .flash { background: #eef; padding: .5rem; }
+    .muted { color: #666; font-size: .9rem; }
+    .scheduled { color: #8a5a00; }
+    .sending { color: #0057b8; }
+    .sent { color: #1a7f37; }
     .failed { color: #b00; }
+    .status, .open, .closed { font-weight: 600; }
+    .open { color: #1a7f37; }
+    .closed { color: #b00; }
+    td.actions { white-space: nowrap; }
+    form.upload button { display: block; margin-top: .4rem; }  /* under the file picker */
+    form.upload button + button { display: inline-block; }    /* undo Cancel, beside it */
+    form.delete { margin-top: .4rem; }
+    form.delete button { color: #b00; }
+    @media (max-width: 640px) {
+      body { margin: 1rem auto; width: auto; padding: 0 16px; }
+      table, tbody, tr, td { display: block; }
+      tr:has(th) { display: none; }
+      tr { border-bottom: 1px solid #e3e3e3; padding: .75rem 0; }
+      td { border: 0; padding: .15rem 0; }
+      td.actions { white-space: normal; padding-top: .5rem; }
+    }
   </style>
 </head>
 <body>
@@ -29,36 +52,34 @@
 
   <h2>2. Submit assignments</h2>
   {% if not records %}
-    <p>No assignments yet. Upload the schedule first.</p>
+    <p class="muted">No assignments</p>
   {% else %}
   <table>
-    <tr><th>Due</th><th>Problems</th><th>Status</th><th></th></tr>
+    <tr><th>Due</th><th>Problems</th><th>Submission window</th><th>Status</th><th></th></tr>
     {% for r in records %}
     <tr>
-      <td class="nowrap">{{ r.due_at | when }}</td>
-      <td class="problems">
-        {% for t in r.topics %}{{ t.topic }}: {{ t.problems }}<br>{% endfor %}
+      <td class="nowrap">{{ r | due | when }}</td>
+      <td>{% for t in r.topics %}{{ t.topic }}: {{ t.problems }}<br>{% endfor %}</td>
+      <td class="nowrap">
+        {{ r | window }}<br>
+        {% if r.id in open_now %}<span class="open">open</span>{% else %}<span class="closed">closed</span>{% endif %}
       </td>
       <td class="{{ r.status }}">
-        <span class="nowrap">{{ r.status }}</span>
-        {% if r.status == "scheduled" %}<br><span class="nowrap">sends {{ r.send_at | when }}</span>{% endif %}
-        {% if r.status == "failed" %}<br>{{ r.last_error }}{% endif %}
+        <span class="status"{% if r.status == "failed" and r.last_error %} title="{{ r.last_error }}"{% endif %}>{{ r.status }}</span>
       </td>
-      <td>
+      <td class="actions">
         {% if r.status in can_upload %}
           {# Hidden until a file is chosen. "Send" if the window is open now, else "Schedule". #}
           {% set action = "Send" if r.id in open_now else "Schedule" %}
-          <form class="schedule" method="post" action="/hw/{{ r.id }}/submit" enctype="multipart/form-data">
+          <form class="upload" method="post" action="/hw/{{ r.id }}/submit" enctype="multipart/form-data">
             <input type="file" name="pdf" accept=".pdf" required>
             <button hidden data-label="{{ action }}">{{ action }}</button>
           </form>
         {% endif %}
         {% if r.status == "scheduled" %}
-          <form method="post" action="/hw/{{ r.id }}/cancel"
-                onsubmit="return confirm('Cancel this? The queued email will be deleted and not sent.')">
-            <button>Cancel</button>
-          </form>
+          <form method="post" action="/hw/{{ r.id }}/cancel"><button>Cancel</button></form>
         {% endif %}
+        <form class="delete" method="post" action="/hw/{{ r.id }}/delete"><button>Delete</button></form>
       </td>
     </tr>
     {% endfor %}
@@ -69,7 +90,8 @@
     // 1. The Send/Schedule button appears only when a file is chosen.
     // 2. Undo window: clicking it waits 10 seconds before uploading. Cancel in that time and nothing happens.
     const UNDO_SECONDS = 10;
-    document.querySelectorAll("form.schedule").forEach(form => {
+
+    document.querySelectorAll("form.upload").forEach(form => {
       const input = form.querySelector("input[type=file]");
       const button = form.querySelector("button");
       const label = button.dataset.label;                       // "Send" or "Schedule"
@@ -82,7 +104,7 @@
         const cancel = document.createElement("button");
         cancel.type = "button";
         cancel.textContent = "Cancel";
-        form.append(" ", cancel);
+        button.after(" ", cancel);  // next to the counting-down button
 
         let left = UNDO_SECONDS;
         input.disabled = button.disabled = true;
@@ -108,6 +130,23 @@
         };
       });
     });
+
+    // 3. Live updates: the server pushes a new version the moment anything shown changes
+    const VERSION = {{ version | tojson }};
+    let stale = false;
+    function userIsBusy() {
+      return [...document.querySelectorAll("input[type=file]")].some(i => i.files.length || i.disabled);
+    }
+    function reloadIfStale() {
+      if (stale && !userIsBusy()) location.reload();
+    }
+    // EventSource reconnects by itself, e.g. after a debug-mode restart.
+    new EventSource("/events").onmessage = event => {
+      stale = event.data !== VERSION;
+      reloadIfStale();
+    };
+    document.addEventListener("change", reloadIfStale);
+    document.addEventListener("click", () => setTimeout(reloadIfStale, 0));
   </script>
 </body>
 </html>

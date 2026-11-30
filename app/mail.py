@@ -1,5 +1,6 @@
+"""Logic to handle sending emails in outlook"""
+
 import time
-from datetime import datetime
 from pathlib import Path
 
 import pythoncom
@@ -7,10 +8,8 @@ import win32com.client
 
 from app.error import MailError
 
-OUTBOX = 4      # olFolderOutbox
+SENT = 5        # olFolderSentMail
 MAIL_ITEM = 0   # olMailItem
-TEXT = 1        # olText, for the HWJob tag
-TAG = "HWJob"
 
 
 def _outlook():
@@ -19,25 +18,24 @@ def _outlook():
     try:
         return win32com.client.Dispatch("Outlook.Application")
     except Exception as exc:
-        raise MailError("classic Outlook isn't available on this computer") from exc
+        raise MailError("classic Outlook isn't available") from exc
 
 
-def schedule(rec: dict, pdf: Path, cfg: dict, send_at: datetime) -> str:
-    """Create the email in Outlook, held until send_at, and send it. Returns its job tag."""
+def send(rec: dict, pdf: Path, cfg: dict) -> str:
+    """Send the email now. Returns its job tag."""
     if not cfg.get("instructor_email"):
-        raise MailError("INSTRUCTOR_EMAIL is not set in .env")
+        raise MailError("INSTRUCTOR_EMAIL is not set")
 
     outlook = _outlook()
     job = f"{rec['id']}_{int(time.time())}"
 
     email = outlook.CreateItem(MAIL_ITEM)
+    if cfg.get("sender_email"):
+        _set_sender(email, _account(outlook, cfg["sender_email"]))
     email.To = cfg["instructor_email"]
     email.Subject = rec["subject"]
     email.Body = rec["body"]
     email.Attachments.Add(str(pdf.resolve()))
-    # Outlook reads this as this computer's local time, without a time zone.
-    email.DeferredDeliveryTime = send_at.astimezone().replace(tzinfo=None)
-    email.UserProperties.Add(TAG, TEXT).Value = job
     try:
         email.Send()
     except Exception as exc:
@@ -45,28 +43,24 @@ def schedule(rec: dict, pdf: Path, cfg: dict, send_at: datetime) -> str:
     return job
 
 
-def cancel(job: str) -> None:
-    """Delete the held email from the Outbox so it never sends."""
-    email = _find_in_outbox(_outlook(), job)
-    if email is None:
-        raise MailError("it's no longer in the Outlook Outbox (already sent, or deleted there)")
-    email.Delete()
-
-
-def is_sent(job: str) -> bool:
-    """True once the email has left the Outbox. Only ask after its send time."""
+def is_sent(subject: str) -> bool:
     try:
         outlook = _outlook()
     except MailError:
         return False  # can't tell without Outlook; leave the status as it is
-    return _find_in_outbox(outlook, job) is None
+    sent = outlook.GetNamespace("MAPI").GetDefaultFolder(SENT).Items
+    return sent.Restrict("[Subject] = '" + subject.replace("'", "''") + "'").Count > 0
 
 
-def _find_in_outbox(outlook, job: str):
-    """The Outbox email whose HWJob tag is `job`, or None."""
-    outbox = outlook.GetNamespace("MAPI").GetDefaultFolder(OUTBOX)
-    for item in outbox.Items:
-        tag = item.UserProperties.Find(TAG)
-        if tag is not None and tag.Value == job:
-            return item
-    return None
+def _account(outlook, address: str):
+    for account in outlook.Session.Accounts:
+        if account.SmtpAddress.lower() == address.lower():
+            return account
+    raise MailError(f"no Outlook account for {address} (SENDER_EMAIL in .env)")
+
+
+def _set_sender(email, account) -> None:
+    try:
+        email._oleobj_.Invoke(64209, 0, 8, 0, account._oleobj_)
+    except AttributeError:
+        email.SendUsingAccount = account  # test fakes have no _oleobj_

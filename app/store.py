@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 from pathlib import Path
 
 # data/
@@ -7,6 +8,9 @@ from pathlib import Path
 #   uploads/       files as uploaded (schedule.pdf, HW_<due date>.pdf)
 #   submissions/   the compressed PDF that gets emailed (MATH250_HW_<due date>.pdf)
 DATA_DIR = Path("data")
+
+# Notified on every save, so the live page can update the moment a record changes.
+changed = threading.Condition()
 
 def get_assignments_dir() -> Path:
     return DATA_DIR / "assignments"
@@ -20,8 +24,10 @@ def get_submissions_dir() -> Path:
 def get_assignment_path(hw_id: str) -> Path:
     return get_assignments_dir() / f"HW_{hw_id}.json"
 
+def get_upload_pdf(hw_id: str) -> Path:
+    return get_uploads_dir() / f"HW_{hw_id}.pdf"
+
 def get_submission_pdf(hw_id: str) -> Path:
-    get_submissions_dir().mkdir(parents=True, exist_ok=True)
     return get_submissions_dir() / f"MATH250_HW_{hw_id}.pdf"
 
 def load(hw_id: str) -> dict | None:
@@ -36,6 +42,16 @@ def save_record(rec: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(rec, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+    _notify()
+
+def delete(hw_id: str) -> None:
+    for path in (get_assignment_path(hw_id), get_upload_pdf(hw_id), get_submission_pdf(hw_id)):
+        path.unlink(missing_ok=True)
+    _notify()
+
+def _notify() -> None:
+    with changed:
+        changed.notify_all()
 
 def get_all_records() -> list[dict]:
     if not get_assignments_dir().exists():

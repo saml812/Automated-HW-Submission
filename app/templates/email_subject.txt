@@ -1,1 +1,1 @@
-MATH250 HW Submission due {{ due.strftime("%m/%d/%Y") }} — {{ student_name }}
+MATH250 HW Submission due {{ due.strftime("%m/%d/%Y") }}

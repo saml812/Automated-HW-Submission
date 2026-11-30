@@ -1,6 +1,7 @@
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -22,7 +23,7 @@ def setup(monkeypatch, tmp_path):
     monkeypatch.setitem(web.CONFIG, "class_start", "11:00")
     monkeypatch.setitem(web.CONFIG, "window_opens", "00:00")
     monkeypatch.setitem(web.CONFIG, "max_mb", 3.0)
-    store.save_record({"id": DUE, "due_at": f"{DUE}T11:00", "status": "pending",
+    store.save_record({"id": DUE, "status": "pending",
                 "topics": [{"topic": "Reversing the Order of Integration", "problems": "1, 3, 5"}]})
     set_time(monkeypatch, 2026, 11, 30, 12, 0)  # two days early, unless a test changes it
 
@@ -31,15 +32,15 @@ def set_time(monkeypatch, *when):
 
 @pytest.fixture
 def flow(monkeypatch):
-    """Fake Outlook sending: records scheduled and canceled jobs instead of using Outlook."""
-    fake = SimpleNamespace(sent=[], canceled=[])
+    """Fake Outlook: records each email handed to it (and when) instead of sending."""
+    fake = SimpleNamespace(sent=[], in_sent_items=set())
 
-    def schedule(rec, pdf, cfg, send_at):
-        fake.sent.append(SimpleNamespace(rec=rec, pdf=pdf, send_at=send_at))
-        return "job-1"
+    def send(rec, pdf, cfg):
+        fake.sent.append(SimpleNamespace(rec=dict(rec), pdf=pdf, at=web.now()))
+        return f"job-{len(fake.sent)}"
 
-    monkeypatch.setattr(mail, "schedule", schedule)
-    monkeypatch.setattr(mail, "cancel", lambda job: fake.canceled.append(job))
+    monkeypatch.setattr(mail, "send", send)
+    monkeypatch.setattr(mail, "is_sent", lambda subject: subject in fake.in_sent_items)
     return fake
 
 
@@ -64,10 +65,10 @@ def test_import_groups_rows_by_due_date(monkeypatch):
         "Changing Variables: 2,3"))
 
     assert web.import_schedule(DUMMY) == (
-        "Imported 4 rows into 2 assignments. Couldn't read a due date for: Changing Variables.")
+        "Schedule imported (no date for: Changing Variables).")
     assert [t["topic"] for t in record()["topics"]] == [
         "Double Integrals", "Reversing the Order of Integration"]
-    assert record("2026-12-14")["due_at"] == "2026-12-14T11:00"
+    assert web.window_end(record("2026-12-14")) == datetime(2026, 12, 14, 11, 0, tzinfo=NY)
 
 
 def test_import_leaves_sent_assignment_alone(monkeypatch, flow):
@@ -77,108 +78,230 @@ def test_import_leaves_sent_assignment_alone(monkeypatch, flow):
     web.import_schedule(DUMMY)
 
     assert record()["topics"] == []
-    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 is already sent."
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 already sent."
     assert flow.sent == []
 
-#  Submit 
-def test_submit_builds_email_and_schedules_for_midnight(flow, tmp_path):
-    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 scheduled for 12/02/2026 12:00 AM."
-
-    sent = flow.sent[0]
-    assert sent.send_at == MIDNIGHT
-    assert sent.rec["subject"] == "MATH250 HW Submission due 12/02/2026 — Sam Lin"
-    assert "due Wednesday, December 02, 2026" in sent.rec["body"]
-    assert sent.pdf == tmp_path / "submissions" / f"MATH250_HW_{DUE}.pdf" and sent.pdf.exists()
+#  Submit
+def test_submit_before_window_is_held_by_the_app(flow):
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 scheduled."
+    assert flow.sent == []  # nothing goes to Outlook until the window opens
 
     rec = record()
-    assert (rec["status"], rec["send_at"], rec["job"]) == ("scheduled", "2026-12-02T00:00", "job-1")
-    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 is already scheduled."
+    assert rec["status"] == "scheduled"
+    assert rec["subject"] == "MATH250 HW Submission due 12/02/2026"
+    assert "due Wednesday, December 02, 2026" in rec["body"]
+    assert store.get_submission_pdf(DUE).exists()
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 already scheduled."
 
 def test_submit_inside_window_sends_now(monkeypatch, flow):
     set_time(monkeypatch, 2026, 12, 2, 10, 55)
-    web.submit(DUE, DUMMY)
-    assert flow.sent[0].send_at == datetime(2026, 12, 2, 10, 55, tzinfo=NY)
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 sending."
+    assert flow.sent == []  # the request never waits on Outlook...
+    web.check_sends()       # ...the background sender (woken right away) hands it over
+    (sent,) = flow.sent
+    assert sent.pdf == store.get_submission_pdf(DUE)
+    assert (record()["status"], record()["job"]) == ("sending", "job-1")
 
 def test_submit_after_class_starts_is_refused(monkeypatch, flow):
     set_time(monkeypatch, 2026, 12, 2, 11, 1)
-    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026: the submission window has closed."
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 closed."
     assert flow.sent == []
 
 def test_send_failure_marks_failed_then_resubmit_works(monkeypatch, flow):
-    def fail(rec, pdf, cfg, send_at):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    def fail(rec, pdf, cfg):
         raise mail.MailError("classic Outlook isn't available on this computer")
-    monkeypatch.setattr(mail, "schedule", fail)
+    monkeypatch.setattr(mail, "send", fail)
 
-    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 failed: classic Outlook isn't available on this computer"
-    assert record()["status"] == "failed"
-
-    monkeypatch.setattr(mail, "schedule", lambda rec, pdf, cfg, send_at: "msg-2")
     web.submit(DUE, DUMMY)
-    assert record()["status"] == "scheduled" and record()["last_error"] is None
+    web.check_sends()
+    assert record()["status"] == "failed"
+    assert record()["last_error"] == "classic Outlook isn't available on this computer"
 
-#  Cancel 
-def test_cancel_deletes_queued_email_and_resets(flow):
+    monkeypatch.setattr(mail, "send", lambda rec, pdf, cfg: "job-2")
+    web.submit(DUE, DUMMY)
+    web.check_sends()
+    assert record()["status"] == "sending" and record()["last_error"] is None
+
+#  Background sender
+def test_sender_waits_then_sends_when_window_opens(monkeypatch, flow):
+    web.submit(DUE, DUMMY)
+    web.check_sends()
+    assert flow.sent == []  # still two days early
+
+    set_time(monkeypatch, 2026, 12, 2, 0, 0)
+    web.check_sends()
+    assert [s.at for s in flow.sent] == [MIDNIGHT]
+    assert record()["status"] == "sending"
+
+    web.check_sends()
+    assert len(flow.sent) == 1  # never sent twice
+
+def test_sender_marks_sent_once_in_sent_items(monkeypatch, flow):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    web.submit(DUE, DUMMY)
+    web.check_sends()
+    assert record()["status"] == "sending"
+
+    flow.in_sent_items.add(record()["subject"])
+    web.check_sends()
+    assert record()["status"] == "sent"
+
+def test_sender_sends_late_start_inside_window(monkeypatch, flow):
+    web.submit(DUE, DUMMY)
+    set_time(monkeypatch, 2026, 12, 2, 9, 30)  # app started mid-window
+    web.check_sends()
+    assert record()["status"] == "sending"
+
+def test_sender_wont_send_after_window_closed(monkeypatch, flow):
+    web.submit(DUE, DUMMY)
+    set_time(monkeypatch, 2026, 12, 2, 11, 30)  # app wasn't running during the window
+    web.check_sends()
+    assert flow.sent == []
+    assert record()["status"] == "failed"
+    assert record()["last_error"] == "window closed before it was sent"
+
+def test_closing_the_window_in_config_stops_a_send(monkeypatch, flow):
+    """The bug: the window was edited to closed, and it still sent."""
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    assert "open" in page()
+    monkeypatch.setitem(web.CONFIG, "class_start", "08:00")  # now it closed at 8:00
+
+    assert web.submit(DUE, DUMMY) == "HW due 12/02/2026 closed."
+    web.check_sends()
+    assert flow.sent == []
+
+def test_window_edited_closed_after_scheduling_doesnt_send(monkeypatch, flow):
+    web.submit(DUE, DUMMY)
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    monkeypatch.setitem(web.CONFIG, "class_start", "08:00")
+    web.check_sends()
+    assert flow.sent == [] and record()["status"] == "failed"
+
+def test_window_edited_later_moves_the_send(monkeypatch, flow):
+    web.submit(DUE, DUMMY)
+    monkeypatch.setitem(web.CONFIG, "window_opens", "09:00")
+    set_time(monkeypatch, 2026, 12, 2, 8, 0)
+    web.check_sends()
+    assert flow.sent == []  # would have gone at midnight under the old window
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    web.check_sends()
+    assert len(flow.sent) == 1
+
+#  Cancel
+def test_cancel_unschedules(flow):
     web.submit(DUE, DUMMY)
 
     assert web.cancel(DUE) == "HW due 12/02/2026 canceled."
-    assert flow.canceled == ["job-1"]
     rec = record()
-    assert (rec["status"], rec["send_at"], rec["job"]) == ("pending", None, None)
+    assert rec["status"] == "pending"
 
-def test_cancel_refused_after_send_time(monkeypatch, flow):
+    web.check_sends()
+    assert flow.sent == []
+
+def test_cancel_after_handed_to_outlook_is_refused(monkeypatch, flow):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
     web.submit(DUE, DUMMY)
-    set_time(monkeypatch, 2026, 12, 2, 0, 5)
-    assert web.cancel(DUE) == "HW due 12/02/2026 can't be canceled: its send time has passed."
-    assert flow.canceled == []
+    web.check_sends()
+    assert web.cancel(DUE) == "HW due 12/02/2026 sending."
 
-def test_cancel_failure_keeps_it_scheduled(monkeypatch, flow):
+def test_delete_removes_assignment_and_its_files(flow):
+    web.submit(DUE, DUMMY)
+    assert store.get_submission_pdf(DUE).exists()
+
+    web.app.test_client().post(f"/hw/{DUE}/delete")
+    assert store.load(DUE) is None
+    assert not store.get_submission_pdf(DUE).exists()
+    assert f"/hw/{DUE}/" not in page()
+
+def test_delete_of_scheduled_never_sends(monkeypatch, flow):
+    web.submit(DUE, DUMMY)
+    assert web.delete(DUE) == "HW due 12/02/2026 deleted."
+    set_time(monkeypatch, 2026, 12, 2, 0, 0)
+    web.check_sends()
+    assert flow.sent == []
+
+def test_delete_while_outlook_is_sending(monkeypatch, flow):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
     web.submit(DUE, DUMMY)
 
-    def fail(job):
-        raise mail.MailError("it has already been sent")
-    monkeypatch.setattr(mail, "cancel", fail)
+    def send_then_deleted(rec, pdf, cfg):
+        store.delete(DUE)  # user clicks Delete while Outlook is busy
+        return "job-1"
+    monkeypatch.setattr(mail, "send", send_then_deleted)
+    web.check_sends()  # doesn't crash or bring the record back
+    assert store.load(DUE) is None
 
-    assert web.cancel(DUE) == "HW due 12/02/2026 was NOT canceled: it has already been sent"
-    assert record()["status"] == "scheduled"
+def test_page_has_delete_button_for_every_status(flow):
+    assert f'action="/hw/{DUE}/delete"' in page()
+    web.submit(DUE, DUMMY)
+    assert f'action="/hw/{DUE}/delete"' in page()
 
 def test_cancel_pending_does_nothing():
-    assert web.cancel(DUE) == "HW due 12/02/2026 is pending; there's nothing to cancel."
+    assert web.cancel(DUE) == "HW due 12/02/2026 pending."
 
-# The page 
-def test_page_lists_assignment_with_hidden_schedule_button():
+# The page
+def test_page_lists_assignment_with_window_and_hidden_schedule_button():
     html = page()
     assert "12/02/2026 11:00 AM" in html and "Reversing the Order of Integration: 1, 3, 5" in html
+    assert "Wed 12/02, 12:00 AM – 11:00 AM" in html
+    assert '<span class="closed">closed</span>' in html
     assert '<button hidden data-label="Schedule">' in html
     assert f"/hw/{DUE}/cancel" not in html
     assert 'name="due_at"' not in html  # due dates can't be edited
 
 def test_page_says_send_when_window_is_open(monkeypatch):
     set_time(monkeypatch, 2026, 12, 2, 9, 0)
-    assert '<button hidden data-label="Send">' in page()
+    html = page()
+    assert '<button hidden data-label="Send">' in html and '<span class="open">open</span>' in html
 
-def test_page_cancel_button_works(flow):
+def test_page_cancel_button_works_without_confirmation(flow):
     web.submit(DUE, DUMMY)
-    assert f"/hw/{DUE}/cancel" in page()
+    html = page()
+    assert f"/hw/{DUE}/cancel" in html and "confirm(" not in html
     web.app.test_client().post(f"/hw/{DUE}/cancel")
-    assert flow.canceled == ["job-1"]
+    assert record()["status"] == "pending"
 
+def first_event() -> str:
+    """The first version the live-update stream pushes to a newly opened page."""
+    response = web.app.test_client().get("/events", buffered=False)
+    chunk = next(response.response)
+    response.close()
+    chunk = chunk.decode() if isinstance(chunk, bytes) else chunk
+    assert chunk.startswith("data: ")
+    return chunk[len("data: "):].strip()
 
-def test_page_marks_sent_after_send_time_once_it_left_the_outbox(monkeypatch, flow):
+def test_live_version_changes_when_status_or_window_changes(monkeypatch, flow):
+    first = first_event()
+    assert first_event() == first
+    assert first == web._version(store.get_all_records(), set())  # what the page was rendered with
+
     web.submit(DUE, DUMMY)
-    monkeypatch.setattr(mail, "is_sent", lambda job: job == "job-1")
+    second = first_event()
+    assert second != first
 
-    page()
-    assert record()["status"] == "scheduled"  # before the send time: not checked yet
+    set_time(monkeypatch, 2026, 12, 2, 0, 0)  # window opens
+    assert first_event() != second
 
-    set_time(monkeypatch, 2026, 12, 2, 0, 5)
-    page()
-    assert record()["status"] == "sent"
+def test_saving_wakes_the_live_stream():
+    woke = []
+    def wait():
+        with store.changed:  # saving needs this lock, so it can only happen once wait() releases it
+            ready.set()
+            woke.append(store.changed.wait(timeout=5))
+    ready = threading.Event()
+    waiter = threading.Thread(target=wait)
+    waiter.start()
+    ready.wait()
+    store.save_record(record())
+    waiter.join()
+    assert woke == [True]
 
 def test_upload_rejects_non_pdf_and_bad_id():
     client = web.app.test_client()
     response = client.post(f"/hw/{DUE}/submit", data={"pdf": (BytesIO(b"x"), "hw.zip")},
                            follow_redirects=True)
-    assert "Only PDF files are accepted." in response.get_data(as_text=True)
+    assert "PDF only." in response.get_data(as_text=True)
     assert client.post("/hw/..%5C..%5Cx/submit").status_code == 404  # ids become file names
     fake = {"pdf": (BytesIO(b"x"), "hw.pdf")}
     assert client.post("/hw/2026-02-30/submit", data=fake).status_code == 404  # not a real date
