@@ -17,8 +17,8 @@ DUMMY = Path(__file__).parent.parent / "samples" / "test_homework.pdf"
 @pytest.fixture(autouse=True)
 def setup(monkeypatch, tmp_path):
     monkeypatch.setattr(store, "DATA_DIR", tmp_path)  # never touch the real data/
-    monkeypatch.setitem(web.CONFIG, "student_name", "Sam Lin")
-    monkeypatch.setitem(web.CONFIG, "instructor_email", "prof@example.edu")
+    monkeypatch.setitem(web.CONFIG, "student_name", "John Doe")
+    monkeypatch.setitem(web.CONFIG, "recipient_email", "prof@example.edu")
     monkeypatch.setitem(web.CONFIG, "timezone", "America/New_York")
     monkeypatch.setitem(web.CONFIG, "class_start", "11:00")
     monkeypatch.setitem(web.CONFIG, "window_opens", "00:00")
@@ -33,14 +33,18 @@ def set_time(monkeypatch, *when):
 @pytest.fixture
 def flow(monkeypatch):
     """Fake Outlook: records each email handed to it (and when) instead of sending."""
-    fake = SimpleNamespace(sent=[], in_sent_items=set())
+    fake = SimpleNamespace(sent=[], in_sent_items=set(), in_outbox=set())
 
     def send(rec, pdf, cfg):
         fake.sent.append(SimpleNamespace(rec=dict(rec), pdf=pdf, at=web.now()))
         return f"job-{len(fake.sent)}"
 
     monkeypatch.setattr(mail, "send", send)
-    monkeypatch.setattr(mail, "is_sent", lambda subject: subject in fake.in_sent_items)
+    def where(subject):
+        if subject in fake.in_sent_items:
+            return "sent"
+        return "outbox" if subject in fake.in_outbox else "missing"
+    monkeypatch.setattr(mail, "where", where)
     return fake
 
 
@@ -336,3 +340,57 @@ def test_import_unmarks_past_if_window_moved_later(monkeypatch, flow):
     monkeypatch.setitem(web.CONFIG, "class_start", "13:00")
     web.import_schedule(DUMMY)
     assert record()["status"] == "pending"
+
+
+#  Stuck "sending" safety nets
+def test_status_follows_outlook_outbox_then_sent(monkeypatch, flow):
+    """e.g. Outlook's sign-in expired: the email waits in the Outbox until you sign in."""
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    web.submit(DUE, DUMMY)
+    web.check_sends()
+    flow.in_outbox.add(record()["subject"])
+
+    set_time(monkeypatch, 2026, 12, 2, 13, 0)  # hours later, even past class start
+    web.check_sends()
+    assert record()["status"] == "sending"  # no app-side timer: Outlook still has it
+
+    flow.in_sent_items.add(record()["subject"])  # signed in; Outlook sent it
+    web.check_sends()
+    assert record()["status"] == "sent"
+
+def test_status_failed_when_gone_from_outlook(monkeypatch, flow):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    web.submit(DUE, DUMMY)
+    web.check_sends()
+    web.check_sends()
+    assert record()["status"] == "sending"  # just handed over: may be between folders
+
+    set_time(monkeypatch, 2026, 12, 2, 9, 2)  # deleted from the Outbox meanwhile
+    web.check_sends()
+    assert record()["status"] == "failed"
+    assert record()["last_error"] == "not in Outlook's Outbox or Sent Items"
+
+def test_status_unchanged_when_outlook_cant_tell(monkeypatch, flow):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    web.submit(DUE, DUMMY)
+    web.check_sends()
+    monkeypatch.setattr(mail, "where", lambda subject: None)
+    set_time(monkeypatch, 2026, 12, 2, 9, 30)
+    web.check_sends()
+    assert record()["status"] == "sending"
+
+def test_unexpected_send_error_marks_failed(monkeypatch, flow):
+    set_time(monkeypatch, 2026, 12, 2, 9, 0)
+    web.submit(DUE, DUMMY)
+    def boom(rec, pdf, cfg):
+        raise RuntimeError("COM went away")
+    monkeypatch.setattr(mail, "send", boom)
+    web.check_sends()
+    assert record()["status"] == "failed" and record()["last_error"] == "COM went away"
+
+def test_page_script_has_no_template_code():
+    """Jinja inside <script> broke the editor ("Property assignment expected")."""
+    html = page()
+    script = html[html.index("<script>"):]
+    assert "{{" not in script and "{%" not in script
+    assert 'data-version="' in html

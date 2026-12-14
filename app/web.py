@@ -14,17 +14,17 @@ from flask import Flask, Response, abort, flash, redirect, render_template, requ
 from app import mail, pdfs, store
 
 # Configuration
-load_dotenv()
+load_dotenv(override=True)  # .env wins, so edits apply on restart
 
 CONFIG = {
     "student_name": os.getenv("STUDENT_NAME", ""),
-    "instructor_email": os.getenv("INSTRUCTOR_EMAIL", ""),
+    "recipient_email": os.getenv("RECIPIENT_EMAIL", ""),
     "sender_email": os.getenv("SENDER_EMAIL", ""),
 
     # settings
     "timezone": "America/New_York",
-    "class_start": "18:00",   # due time
-    "window_opens": "17:32",  # start time
+    "class_start": "11:00",   # due time
+    "window_opens": "00:00",  # start time
     "max_mb": 5.0,            # max attachment size
     "check_every": 5,         # seconds between send checks
 }
@@ -203,29 +203,42 @@ def check_sends() -> None:
                 elif window_open(rec):
                     rec["status"] = "sending"  # claim it
                     rec["job"] = None
+                    rec["sending_since"] = now().isoformat()
                     store.save_record(rec)
                     to_send.append(rec)
-            elif rec["status"] == "sending" and rec.get("job"):  # job = Outlook accepted it
+            elif rec["status"] == "sending":
                 to_confirm.append(rec)
 
     for rec in to_send:
         changes = {}
         try:
             changes["job"] = mail.send(rec, store.get_submission_pdf(rec["id"]), CONFIG)
-        except mail.MailError as exc:
+        except Exception as exc:  # MailError, or anything unexpected: never leave it "sending"
             changes = {"status": "failed", "last_error": str(exc)}
         with LOCK:
             current = store.load(rec["id"])
             if current and current["status"] == "sending":  # skip if deleted meanwhile
                 store.save_record({**current, **changes})
 
+    # Outbox = sending
+    # Sent Items = sent, in neither = failed
     for rec in to_confirm:
-        if mail.is_sent(rec["subject"]):
-            with LOCK:
-                current = store.load(rec["id"])
-                if current and current["status"] == "sending" and current.get("job") == rec["job"]:
-                    current["status"] = "sent"
-                    store.save_record(current)
+        place = mail.where(rec["subject"])
+        if place == "sent":
+            changes = {"status": "sent"}
+        elif place == "missing" and _handed_off_a_while_ago(rec):
+            changes = {"status": "failed", "last_error": "not in Outlook's Outbox or Sent Items"}
+        else:
+            continue  # in the Outbox, just handed over, or Outlook can't tell right now
+        with LOCK:
+            current = store.load(rec["id"])
+            if current and current["status"] == "sending":
+                store.save_record({**current, **changes})
+
+def _handed_off_a_while_ago(rec: dict) -> bool:
+    """Past the moment Outlook may briefly have it in neither folder (Outbox -> Sent Items)."""
+    since = rec.get("sending_since")
+    return not since or (now() - datetime.fromisoformat(since)).total_seconds() > 60
 
 def _sender_loop() -> None:
     """Run check_sends every few seconds, or right away when woken."""
@@ -333,9 +346,9 @@ def _run(action, *args) -> None:
         flash("Rejected.")
 
 if __name__ == "__main__":
-    debug = os.getenv("DEBUG") == "1"  # restart on code/template edits
+    debug = os.getenv("DEBUG") == "1"  # restart on code, template and .env edits
     # Debug mode runs two processes; only the server one sends
     if not debug or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         start_sender()
-    templates = [str(p) for p in (Path(__file__).parent / "templates").iterdir()]
-    app.run(host="127.0.0.1", port=5000, debug=debug, extra_files=templates)
+    watch = [str(p) for p in (Path(__file__).parent / "templates").iterdir()] + [".env"]
+    app.run(host="127.0.0.1", port=5000, debug=debug, extra_files=watch)

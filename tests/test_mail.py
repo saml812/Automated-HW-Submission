@@ -6,7 +6,7 @@ from app import mail
 
 DUMMY = Path(__file__).parent.parent / "samples" / "test_homework.pdf"
 REC = {"id": "2026-12-02", "subject": "s", "body": "b"}
-CFG = {"instructor_email": "prof@example.edu"}
+CFG = {"recipient_email": "prof@example.edu"}
 
 
 # A tiny stand-in for Outlook: just the parts mail.py touches.
@@ -34,14 +34,15 @@ class Items(list):
 class FakeOutlook:
     def __init__(self):
         self.handed_off = []
-        self.sent = Items()
+        self.outbox, self.sent = Items(), Items()
 
     def CreateItem(self, kind):
         return Email(self)
 
     def GetNamespace(self, name):
-        folder = type("F", (), {"Items": self.sent})()
-        return type("NS", (), {"GetDefaultFolder": lambda _, number: folder})()
+        folders = {mail.OUTBOX: self.outbox, mail.SENT: self.sent}
+        return type("NS", (), {"GetDefaultFolder":
+                               lambda _, number: type("F", (), {"Items": folders[number]})()})()
 
 
 @pytest.fixture
@@ -59,19 +60,42 @@ def test_send_hands_email_to_outlook(outlook):
     assert email.attachments == [str(DUMMY.resolve())]
 
 
-def test_send_needs_instructor_email(outlook):
-    with pytest.raises(mail.MailError, match="INSTRUCTOR_EMAIL"):
-        mail.send(REC, DUMMY, {"instructor_email": ""})
+def test_send_needs_recipient_email(outlook):
+    with pytest.raises(mail.MailError, match="RECIPIENT_EMAIL"):
+        mail.send(REC, DUMMY, {"recipient_email": ""})
 
 
-def test_is_sent_once_in_sent_items(outlook):
+def test_where_follows_the_email_through_outlook(outlook):
     mail.send(REC, DUMMY, CFG)
-    assert not mail.is_sent("s")
-    outlook.sent.append(outlook.handed_off[0])  # Exchange sent it
-    assert mail.is_sent("s")
+    assert mail.where("s") == "missing"
+    outlook.outbox.append(outlook.handed_off[0])
+    assert mail.where("s") == "outbox"
+    outlook.outbox.clear()
+    outlook.sent.append(outlook.handed_off[0])
+    assert mail.where("s") == "sent"
 
 
-def test_is_sent_handles_apostrophe_in_subject(outlook):
+def test_where_handles_apostrophe_in_subject(outlook):
     mail.send({**REC, "subject": "Sam's HW"}, DUMMY, CFG)
     outlook.sent.append(outlook.handed_off[0])
-    assert mail.is_sent("Sam's HW")
+    assert mail.where("Sam's HW") == "sent"
+
+
+def test_send_wraps_errors_before_send(outlook, monkeypatch):
+    class Broken(Email):
+        @property
+        def Attachments(self):
+            raise RuntimeError("attachment failed")
+        @Attachments.setter
+        def Attachments(self, value):
+            pass
+    monkeypatch.setattr(outlook, "CreateItem", lambda kind: Broken(outlook))
+    with pytest.raises(mail.MailError, match="attachment failed"):
+        mail.send(REC, DUMMY, CFG)
+
+
+def test_where_is_none_when_outlook_errors(monkeypatch):
+    def broken():
+        raise RuntimeError("Outlook busy")
+    monkeypatch.setattr(mail, "_outlook", broken)
+    assert mail.where("s") is None

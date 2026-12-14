@@ -38,7 +38,7 @@
     }
   </style>
 </head>
-<body>
+<body data-version="{{ version }}">
   <h1>MATH250 Automated Assignment Submission</h1>
 
   {% for message in get_flashed_messages() %}
@@ -133,7 +133,7 @@
     });
 
     // 3. Live updates: the server pushes a new version the moment anything shown changes
-    const VERSION = {{ version | tojson }};
+    const VERSION = document.body.dataset.version;
     let stale = false;
     function userIsBusy() {
       return [...document.querySelectorAll("input[type=file]")].some(i => i.files.length || i.disabled);

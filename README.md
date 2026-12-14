@@ -23,7 +23,7 @@ Run `run.bat`, then open http://127.0.0.1:5000.
 
 ## Settings
 
-- `.env`: `STUDENT_NAME`, `INSTRUCTOR_EMAIL`, `SENDER_EMAIL` and `DEBUG=1`
+- `.env`: `STUDENT_NAME`, `RECIPIENT_EMAIL`, `SENDER_EMAIL` and `DEBUG=1`
 - `CONFIG` in `app/web.py`: class time, send window, size limit.
 
 ## Test

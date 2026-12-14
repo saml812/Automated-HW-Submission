@@ -8,6 +8,7 @@ import win32com.client
 
 from app.error import MailError
 
+OUTBOX = 4      # olFolderOutbox
 SENT = 5        # olFolderSentMail
 MAIL_ITEM = 0   # olMailItem
 
@@ -20,36 +21,40 @@ def _outlook():
     except Exception as exc:
         raise MailError("classic Outlook isn't available") from exc
 
-
 def send(rec: dict, pdf: Path, cfg: dict) -> str:
     """Send the email now. Returns its job tag."""
-    if not cfg.get("instructor_email"):
-        raise MailError("INSTRUCTOR_EMAIL is not set")
+    if not cfg.get("recipient_email"):
+        raise MailError("RECIPIENT_EMAIL is not set")
 
     outlook = _outlook()
     job = f"{rec['id']}_{int(time.time())}"
-
-    email = outlook.CreateItem(MAIL_ITEM)
-    if cfg.get("sender_email"):
-        _set_sender(email, _account(outlook, cfg["sender_email"]))
-    email.To = cfg["instructor_email"]
-    email.Subject = rec["subject"]
-    email.Body = rec["body"]
-    email.Attachments.Add(str(pdf.resolve()))
     try:
+        email = outlook.CreateItem(MAIL_ITEM)
+        if cfg.get("sender_email"):
+            _set_sender(email, _account(outlook, cfg["sender_email"]))
+        email.To = cfg["recipient_email"]
+        email.Subject = rec["subject"]
+        email.Body = rec["body"]
+        email.Attachments.Add(str(pdf.resolve()))
         email.Send()
+    except MailError:
+        raise
     except Exception as exc:
         raise MailError(f"Outlook couldn't send it: {exc}") from exc
     return job
 
 
-def is_sent(subject: str) -> bool:
+def where(subject: str) -> str | None:
+    query = "[Subject] = '" + subject.replace("'", "''") + "'"
     try:
-        outlook = _outlook()
-    except MailError:
-        return False  # can't tell without Outlook; leave the status as it is
-    sent = outlook.GetNamespace("MAPI").GetDefaultFolder(SENT).Items
-    return sent.Restrict("[Subject] = '" + subject.replace("'", "''") + "'").Count > 0
+        mapi = _outlook().GetNamespace("MAPI")
+        if mapi.GetDefaultFolder(SENT).Items.Restrict(query).Count:
+            return "sent"
+        if mapi.GetDefaultFolder(OUTBOX).Items.Restrict(query).Count:
+            return "outbox"
+        return "missing"
+    except Exception:
+        return None  # check again next pass
 
 
 def _account(outlook, address: str):
